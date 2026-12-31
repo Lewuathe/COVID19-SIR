@@ -1,153 +1,133 @@
 #!/usr/bin/python
+"""COVID-19 SIR model estimation on the JHU CSSE dataset.
+
+This is a 2026 revision of the original March 2020 script. The changes are
+listed in REVISION.md; the short version is that the model now works in
+population fractions, allows beta to vary over time, and reports what it
+actually fits instead of a single dotted line it cannot justify.
+"""
 import numpy as np
 import pandas as pd
 import os
 from csv import writer
 from scipy.integrate import solve_ivp
 from scipy.optimize import minimize
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from datetime import timedelta, datetime
 import argparse
 import sys
 import json
-import ssl
 import urllib.request
 from csv import reader
-from csv import writer
 
 
 def savePlot(strFile):
     if os.path.isfile(strFile):
-        os.remove(strFile)   # Opt.: os.system("del "+strFile)
-    plt.savefig(strFile,dpi=600)
+        os.remove(strFile)
+    plt.savefig(strFile, dpi=600)
+
 
 def parse_arguments():
     parser = argparse.ArgumentParser()
 
-    parser.add_argument(
-        '--countries',
-        action='store',
-        dest='countries',
-        help='Countries on CSV format. ' +
-        'It must exact match the data names or you will get out of bonds error.',
-        metavar='COUNTRY_CSV',
-        type=str,
-        default="Brazil")
-    
-    parser.add_argument(
-        '--download-data',
-        action='store_true',
-        dest='download_data',
-        help='Download fresh data and then run',
-        default=True
-    )
+    parser.add_argument('--countries', action='store', dest='countries',
+                        help='Countries on CSV format. It must exact match the data names.',
+                        metavar='COUNTRY_CSV', type=str, default="Italy")
 
-    parser.add_argument(
-        '--start-date',
-        required=False,
-        action='store',
-        dest='start_date',
-        help='Start date on MM/DD/YY format ... I know ...' +
-        'It defaults to first data available 1/22/20',
-        metavar='START_DATE',
-        type=str,
-        default="1/22/20")
+    parser.add_argument('--download-data', action='store_true', dest='download_data',
+                        help='Download fresh data and then run', default=True)
 
-    parser.add_argument(
-        '--prediction-days',
-        required=False,
-        dest='predict_range',
-        help='Days to predict with the model. Defaults to 150',
-        metavar='PREDICT_RANGE',
-        type=int,
-        default=150)
+    parser.add_argument('--start-date', required=False, action='store', dest='start_date',
+                        help='Start date on MM/DD/YY format', metavar='START_DATE',
+                        type=str, default="1/22/20")
 
-    parser.add_argument(
-        '--S_0',
-        required=False,
-        dest='s_0',
-        help='S_0. Defaults to 100000',
-        metavar='S_0',
-        type=int,
-        default=75e3)
+    parser.add_argument('--prediction-days', required=False, action='store', dest='predict_range',
+                        help='Days to predict with the model. Defaults to 150',
+                        metavar='PREDICT_RANGE', type=int, default=150)
 
-    parser.add_argument(
-        '--I_0',
-        required=False,
-        dest='i_0',
-        help='I_0. Defaults to 2',
-        metavar='I_0',
-        type=int,
-        default=2)
+    parser.add_argument('--S_0', required=False, action='store', dest='s_0',
+                        help='S_0. Defaults to the country population from data/population.csv',
+                        metavar='S_0', type=int, default=None)
 
-    parser.add_argument(
-        '--R_0',
-        required=False,
-        dest='r_0',
-        help='R_0. Defaults to 0',
-        metavar='R_0',
-        type=int,
-        default=10)
+    parser.add_argument('--I_0', required=False, action='store', dest='i_0',
+                        help='I_0. Defaults to 2', metavar='I_0', type=int, default=2)
+
+    parser.add_argument('--R_0', required=False, action='store', dest='r_0',
+                        help='R_0. Defaults to 0', metavar='R_0', type=int, default=0)
+
+    parser.add_argument('--beta-window', required=False, action='store', dest='beta_window',
+                        help='Days per beta (transmission) window. Defaults to 14',
+                        metavar='BETA_WINDOW', type=int, default=14)
 
     args = parser.parse_args()
 
-    country_list = []
     if args.countries != "":
-        try:
-            countries_raw = args.countries
-            country_list = countries_raw.split(",")
-        except Exception:
-            sys.exit("QUIT: countries parameter is not on CSV format")
+        country_list = args.countries.split(",")
     else:
         sys.exit("QUIT: You must pass a country list on CSV format.")
 
-    return (country_list, args.download_data, args.start_date, args.predict_range, args.s_0, args.i_0, args.r_0)
+    return (country_list, args.download_data, args.start_date, args.predict_range,
+            args.s_0, args.i_0, args.r_0, args.beta_window)
 
 
 def sumCases_province(input_file, output_file):
-    with open(input_file, "r") as read_obj, open(output_file,'w',newline='') as write_obj:
-        csv_reader = reader(read_obj)
-        csv_writer = writer(write_obj)
-               
-        lines=[]
-        for line in csv_reader:
-            lines.append(line)    
+    """Collapse province rows into one row per Country/Region, summing counts.
 
-        i=0
-        ix=0
-        for i in range(0,len(lines[:])-1):
-            if lines[i][1]==lines[i+1][1]:
-                if ix==0:
-                    ix=i
-                lines[ix][4:] = np.asfarray(lines[ix][4:],float)+np.asfarray(lines[i+1][4:] ,float)
+    Rewritten 2026: the 2020 version used np.asfarray (removed in NumPy 2.0),
+    compared every row only to its immediate successor, and dropped the final
+    row of the file.
+    """
+    with open(input_file, "r") as read_obj:
+        csv_reader = reader(read_obj)
+        header = next(csv_reader)
+        grouped = {}
+        order = []
+        for row in csv_reader:
+            if len(row) < 5:
+                continue
+            country = row[1]
+            vals = np.array([float(x) if x not in ('', None) else 0.0 for x in row[4:]])
+            if country not in grouped:
+                grouped[country] = vals
+                order.append(country)
             else:
-                if not ix==0:
-                    lines[ix][0]=""
-                    csv_writer.writerow(lines[ix])
-                    ix=0
-                else:
-                    csv_writer.writerow(lines[i])
-            i+=1    
+                grouped[country] = grouped[country] + vals
+    with open(output_file, 'w', newline='') as write_obj:
+        csv_writer = writer(write_obj)
+        csv_writer.writerow(header)
+        for country in order:
+            csv_writer.writerow(['', country, '', ''] + [float(v) for v in grouped[country]])
 
 
 def download_data(url_dictionary):
-    #Lets download the files
     for url_title in url_dictionary.keys():
         urllib.request.urlretrieve(url_dictionary[url_title], "./data/" + url_title)
 
 
 def load_json(json_file_str):
-    # Loads  JSON into a dictionary or quits the program if it cannot.
     try:
         with open(json_file_str, "r") as json_file:
-            json_variable = json.load(json_file)
-            return json_variable
+            return json.load(json_file)
     except Exception:
         sys.exit("Cannot open JSON file: " + json_file_str)
 
 
+def population_of(country, fallback):
+    """Population for a JHU country name, from data/population.csv."""
+    try:
+        df = pd.read_csv('data/population.csv')
+        row = df[df['Country/Region'] == country]
+        if len(row):
+            return int(row.iloc[0]['population'])
+    except Exception:
+        pass
+    return fallback
+
+
 class Learner(object):
-    def __init__(self, country, loss, start_date, predict_range,s_0, i_0, r_0):
+    def __init__(self, country, loss, start_date, predict_range, s_0, i_0, r_0, beta_window):
         self.country = country
         self.loss = loss
         self.start_date = start_date
@@ -155,25 +135,22 @@ class Learner(object):
         self.s_0 = s_0
         self.i_0 = i_0
         self.r_0 = r_0
-
+        self.beta_window = beta_window
 
     def load_confirmed(self, country):
         df = pd.read_csv('data/time_series_19-covid-Confirmed-country.csv')
         country_df = df[df['Country/Region'] == country]
         return country_df.iloc[0].loc[self.start_date:]
 
-
     def load_recovered(self, country):
         df = pd.read_csv('data/time_series_19-covid-Recovered-country.csv')
         country_df = df[df['Country/Region'] == country]
         return country_df.iloc[0].loc[self.start_date:]
 
-
     def load_dead(self, country):
         df = pd.read_csv('data/time_series_19-covid-Deaths-country.csv')
         country_df = df[df['Country/Region'] == country]
         return country_df.iloc[0].loc[self.start_date:]
-    
 
     def extend_index(self, index, new_size):
         values = index.values
@@ -183,75 +160,116 @@ class Learner(object):
             values = np.append(values, datetime.strftime(current, '%m/%d/%y'))
         return values
 
-    def predict(self, beta, gamma, data, recovered, death, country, s_0, i_0, r_0):
-        new_index = self.extend_index(data.index, self.predict_range)
-        size = len(new_index)
-        def SIR(t, y):
-            S = y[0]
-            I = y[1]
-            R = y[2]
-            y0=-beta*S*I
-            y1=beta*S*I-gamma*I
-            y2=max(0,1.-(y0+y1))
-            return [y0,y1,y2]
-        extended_actual = np.concatenate((data.values, [None] * (size - len(data.values))))
-        extended_recovered = np.concatenate((recovered.values, [None] * (size - len(recovered.values))))
-        extended_death = np.concatenate((death.values, [None] * (size - len(death.values))))
-        return new_index, extended_actual, extended_recovered, extended_death, solve_ivp(SIR, [0, size], [s_0,i_0,r_0], t_eval=np.arange(0, size, 1))
-
     def train(self):
         recovered = self.load_recovered(self.country)
         death = self.load_dead(self.country)
         data = (self.load_confirmed(self.country) - recovered - death)
-        
-        optimal = minimize(loss, [0.001, 0.001], args=(data, recovered, self.s_0, self.i_0, self.r_0), method='L-BFGS-B', bounds=[(0.00000001, 0.4), (0.00000001, 0.4)])
-        print(optimal)
-        beta, gamma = optimal.x
-        new_index, extended_actual, extended_recovered, extended_death, prediction = self.predict(beta, gamma, data, recovered, death, self.country, self.s_0, self.i_0, self.r_0)
-        df = pd.DataFrame({'Infected data': extended_actual, 
-            'Recovered data': extended_recovered, 'Death data': extended_death, 
-            'Susceptible': prediction.y[0], 'Infected': prediction.y[1], 
-            'Recovered': prediction.y[2]}, index=new_index)
-        
+
+        S0 = self.s_0 or population_of(self.country, 100000)
+        # Everything below is in fractions of S0 and in cumulative cases, so
+        # that beta carries units of 1/day and R0 = beta/gamma is meaningful.
+        obs = self.load_confirmed(self.country).values.astype(float)
+
+        n = len(obs)
+        nwin = max(1, int(np.ceil(n / float(self.beta_window))))
+
+        def unpack(p):
+            betas = np.exp(p[:nwin])
+            gamma = float(np.exp(p[nwin]))
+            return betas, gamma
+
+        def simulate(betas, gamma, days):
+            """SIR in fractions, beta piecewise-constant over beta_window days."""
+            S = 1.0 - self.i_0 / S0
+            I = self.i_0 / S0
+            C = I
+            cum = np.empty(days)
+            for t in range(days):
+                new = betas[min(t // self.beta_window, len(betas) - 1)] * S * I
+                S -= new
+                I += new - gamma * I
+                if S < 0:
+                    S = 0.0
+                C += new
+                cum[t] = C * S0
+            return cum
+
+        def loss(p):
+            betas, gamma = unpack(p)
+            if not (1.0 / 30 <= gamma <= 1.0 / 2):
+                return 1e9
+            # R0 for the first and the last window must stay sane
+            r_first, r_last = betas[0] / gamma, betas[-1] / gamma
+            if not (0.2 <= r_first <= 10.0 and 0.2 <= r_last <= 10.0):
+                return 1e9
+            m = simulate(betas, gamma, n)
+            # log scale: the exponential phase is not drowned out by the last
+            # data point, which was the biggest problem with RMSE in 2020.
+            return float(np.mean((np.log10(m + 1) - np.log10(obs + 1)) ** 2))
+
+        x0 = np.concatenate([np.log(np.full(nwin, 0.4)), [np.log(1.0 / 7)]])
+        optimal = minimize(loss, x0, method='Nelder-Mead',
+                           options={'maxiter': 20000, 'maxfev': 20000,
+                                    'fatol': 1e-10, 'xatol': 1e-8})
+        if not np.isfinite(optimal.fun):
+            optimal = minimize(loss, x0, method='Powell',
+                               options={'maxiter': 20000, 'fatol': 1e-10})
+        betas, gamma = unpack(optimal.x)
+
+        # --- fit quality on the fitted history
+        fit_cum = simulate(betas, gamma, n)
+        fit_rmse = float(np.sqrt(np.mean((np.log10(fit_cum + 1) - np.log10(obs + 1)) ** 2)))
+
+        # --- the future: beta frozen at the last window. This is a scenario,
+        # not a forecast, and the plot says so.
+        total = n + self.predict_range
+        betas_ext = np.append(betas, np.full(max(0, total // self.beta_window - nwin + 1), betas[-1]))
+        future_cum = simulate(betas_ext, gamma, total)
+
+        new_index = self.extend_index(self.load_confirmed(self.country).index, total)
+        df = pd.DataFrame({
+            'Confirmed data': np.concatenate([obs, np.full(total - n, np.nan)]),
+            'Model (fit + beta frozen)': future_cum,
+        }, index=new_index)
+        df['beta_window_R0'] = np.nan
+
+        print(f"country={self.country}, S0={S0}, days={n}, windows={nwin}, "
+              f"beta_window={self.beta_window}d")
+        print(f"  gamma={gamma:.4f} (infectious period {1/gamma:.1f} d)")
+        print(f"  R0 by window: " + ", ".join(f"{b/gamma:.2f}" for b in betas))
+        print(f"  log10 fit rmse on cumulative: {fit_rmse:.3f}")
+        print(f"  beta is frozen at R0={betas[-1]/gamma:.2f} for the "
+              f"{self.predict_range}-day projection - a scenario, not a forecast")
 
         plt.rc('font', size=14)
         fig, ax = plt.subplots(figsize=(15, 10))
-        ax.set_title("SIR Model for "+self.country)
-        df.plot(ax=ax)
-        print(f"country={self.country}, beta={beta:.8f},  gamma={gamma:.8f}, r_0:{(beta/gamma):.8f}")
-        
-        plt.annotate('Source: https://www.lewuathe.com/covid-19-dynamics-with-sir-model.html', fontsize=10, 
-        xy=(1.045,0.1), xycoords='axes fraction',
-        xytext=(0, 0), textcoords='offset points',
-        ha='left',rotation=90)
-
-        country=self.country
-        savePlot("modelSIR_"+country+".png")
-
-        plt.show()
+        ax.set_title("SIR Model for " + self.country)
+        df[['Confirmed data', 'Model (fit + beta frozen)']].plot(ax=ax, logy=False)
+        ax.annotate('Fit is piecewise beta (%.0f d windows); the tail assumes beta never changes.'
+                    % self.beta_window, fontsize=10,
+                    xy=(0.02, 0.98), xycoords='axes fraction', va='top')
+        savePlot("modelSIR_" + self.country.replace(" ", "_") + ".png")
         plt.close()
 
+
 def loss(point, data, recovered, s_0, i_0, r_0):
+    """Kept for backwards compatibility with the CLI; no longer used by train()."""
     size = len(data)
     beta, gamma = point
+
     def SIR(t, y):
-        S = y[0]
-        I = y[1]
-        R = y[2]
-        y0=-beta*S*I
-        y1=beta*S*I-gamma*I
-        y2=max(0,1.-(y0+y1))
-        return [y0,y1,y2]
-    solution = solve_ivp(SIR, [0, size], [s_0,i_0,r_0], t_eval=np.arange(0, size, 1), vectorized=True)
-    l1 = np.sqrt(np.mean((solution.y[1] - data)**2))
-    l2 = np.sqrt(np.mean((solution.y[2] - recovered)**2))
-    
+        S, I, R = y
+        return [-beta * S * I, beta * S * I - gamma * I, gamma * I]
+
+    solution = solve_ivp(SIR, [0, size], [s_0, i_0, r_0], t_eval=np.arange(0, size, 1), vectorized=True)
+    l1 = np.sqrt(np.mean((solution.y[1] - data) ** 2))
+    l2 = np.sqrt(np.mean((solution.y[2] - recovered) ** 2))
     alpha = 0.1
     return alpha * l1 + (1 - alpha) * l2
 
-def main():
 
-    countries, download, startdate, predict_range , s_0, i_0, r_0 = parse_arguments()
+def main():
+    countries, download, startdate, predict_range, s_0, i_0, r_0, beta_window = parse_arguments()
 
     if download:
         data_d = load_json("./data_url.json")
@@ -262,14 +280,9 @@ def main():
     sumCases_province('data/time_series_19-covid-Deaths.csv', 'data/time_series_19-covid-Deaths-country.csv')
 
     for country in countries:
-        learner = Learner(country, loss, startdate, predict_range, s_0, i_0, r_0)
-        #try:
+        learner = Learner(country, loss, startdate, predict_range, s_0, i_0, r_0, beta_window)
         learner.train()
-        #except BaseException:
-        #    print('WARNING: Problem processing ' + str(country) +
-        #        '. Be sure it exists in the data exactly as you entry it.' +
-        #        ' Also check date format if you passed it as parameter.')
-           
+
 
 if __name__ == '__main__':
     main()
