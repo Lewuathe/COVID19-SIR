@@ -61,6 +61,11 @@ def parse_arguments():
                         help='Days per beta (transmission) window. Defaults to 14',
                         metavar='BETA_WINDOW', type=int, default=14)
 
+    parser.add_argument('--backtest', required=False, action='store', dest='backtest',
+                        help='Hold out the last N days, fit on the rest, report the '
+                             'projection error for those N days',
+                        metavar='DAYS', type=int, default=0)
+
     args = parser.parse_args()
 
     if args.countries != "":
@@ -69,7 +74,7 @@ def parse_arguments():
         sys.exit("QUIT: You must pass a country list on CSV format.")
 
     return (country_list, args.download_data, args.start_date, args.predict_range,
-            args.s_0, args.i_0, args.r_0, args.beta_window)
+            args.s_0, args.i_0, args.r_0, args.beta_window, args.backtest)
 
 
 def sumCases_province(input_file, output_file):
@@ -161,77 +166,23 @@ class Learner(object):
         return values
 
     def train(self):
-        recovered = self.load_recovered(self.country)
-        death = self.load_dead(self.country)
-        data = (self.load_confirmed(self.country) - recovered - death)
-
         S0 = self.s_0 or population_of(self.country, 100000)
-        # Everything below is in fractions of S0 and in cumulative cases, so
-        # that beta carries units of 1/day and R0 = beta/gamma is meaningful.
+        idx = self.load_confirmed(self.country).index
         obs = self.load_confirmed(self.country).values.astype(float)
-
         n = len(obs)
-        nwin = max(1, int(np.ceil(n / float(self.beta_window))))
 
-        def unpack(p):
-            betas = np.exp(p[:nwin])
-            gamma = float(np.exp(p[nwin]))
-            return betas, gamma
+        betas, gamma, fit_rmse = fit_sir(obs, S0, self.i_0, self.beta_window)
+        nwin = len(betas)
 
-        def simulate(betas, gamma, days):
-            """SIR in fractions, beta piecewise-constant over beta_window days."""
-            S = 1.0 - self.i_0 / S0
-            I = self.i_0 / S0
-            C = I
-            cum = np.empty(days)
-            for t in range(days):
-                new = betas[min(t // self.beta_window, len(betas) - 1)] * S * I
-                S -= new
-                I += new - gamma * I
-                if S < 0:
-                    S = 0.0
-                C += new
-                cum[t] = C * S0
-            return cum
-
-        def loss(p):
-            betas, gamma = unpack(p)
-            if not (1.0 / 30 <= gamma <= 1.0 / 2):
-                return 1e9
-            # R0 for the first and the last window must stay sane
-            r_first, r_last = betas[0] / gamma, betas[-1] / gamma
-            if not (0.2 <= r_first <= 10.0 and 0.2 <= r_last <= 10.0):
-                return 1e9
-            m = simulate(betas, gamma, n)
-            # log scale: the exponential phase is not drowned out by the last
-            # data point, which was the biggest problem with RMSE in 2020.
-            return float(np.mean((np.log10(m + 1) - np.log10(obs + 1)) ** 2))
-
-        x0 = np.concatenate([np.log(np.full(nwin, 0.4)), [np.log(1.0 / 7)]])
-        optimal = minimize(loss, x0, method='Nelder-Mead',
-                           options={'maxiter': 20000, 'maxfev': 20000,
-                                    'fatol': 1e-10, 'xatol': 1e-8})
-        if not np.isfinite(optimal.fun):
-            optimal = minimize(loss, x0, method='Powell',
-                               options={'maxiter': 20000, 'fatol': 1e-10})
-        betas, gamma = unpack(optimal.x)
-
-        # --- fit quality on the fitted history
-        fit_cum = simulate(betas, gamma, n)
-        fit_rmse = float(np.sqrt(np.mean((np.log10(fit_cum + 1) - np.log10(obs + 1)) ** 2)))
-
-        # --- the future: beta frozen at the last window. This is a scenario,
-        # not a forecast, and the plot says so.
         total = n + self.predict_range
         betas_ext = np.append(betas, np.full(max(0, total // self.beta_window - nwin + 1), betas[-1]))
-        future_cum = simulate(betas_ext, gamma, total)
+        future_cum = simulate_sir(betas_ext, gamma, total, S0, self.i_0, self.beta_window)
 
-        new_index = self.extend_index(self.load_confirmed(self.country).index, total)
+        new_index = self.extend_index(idx, total)
         df = pd.DataFrame({
             'Confirmed data': np.concatenate([obs, np.full(total - n, np.nan)]),
             'Model (fit + beta frozen)': future_cum,
         }, index=new_index)
-        df['beta_window_R0'] = np.nan
 
         print(f"country={self.country}, S0={S0}, days={n}, windows={nwin}, "
               f"beta_window={self.beta_window}d")
@@ -252,6 +203,89 @@ class Learner(object):
         plt.close()
 
 
+def simulate_sir(betas, gamma, days, S0, i_0=2, beta_window=14):
+    """SIR in population fractions, beta piecewise-constant over beta_window days."""
+    S = 1.0 - i_0 / S0
+    I = i_0 / S0
+    C = I
+    cum = np.empty(days)
+    for t in range(days):
+        new = betas[min(t // beta_window, len(betas) - 1)] * S * I
+        S -= new
+        I += new - gamma * I
+        if S < 0:
+            S = 0.0
+        C += new
+        cum[t] = C * S0
+    return cum
+
+
+def fit_sir(obs, S0, i_0=2, beta_window=14):
+    """Fit piecewise-constant beta and gamma to cumulative cases on a log scale."""
+    n = len(obs)
+    nwin = max(1, int(np.ceil(n / float(beta_window))))
+
+    def unpack(p):
+        return np.exp(p[:nwin]), float(np.exp(p[nwin]))
+
+    def loss(p):
+        betas, gamma = unpack(p)
+        if not (1.0 / 30 <= gamma <= 1.0 / 2):
+            return 1e9
+        r_first, r_last = betas[0] / gamma, betas[-1] / gamma
+        if not (0.2 <= r_first <= 10.0 and 0.2 <= r_last <= 10.0):
+            return 1e9
+        m = simulate_sir(betas, gamma, n, S0, i_0, beta_window)
+        return float(np.mean((np.log10(m + 1) - np.log10(obs + 1)) ** 2))
+
+    x0 = np.concatenate([np.log(np.full(nwin, 0.4)), [np.log(1.0 / 7)]])
+    optimal = minimize(loss, x0, method='Nelder-Mead',
+                       options={'maxiter': 20000, 'maxfev': 20000,
+                                'fatol': 1e-10, 'xatol': 1e-8})
+    if not np.isfinite(optimal.fun):
+        optimal = minimize(loss, x0, method='Powell',
+                           options={'maxiter': 20000, 'fatol': 1e-10})
+    betas, gamma = unpack(optimal.x)
+    m = simulate_sir(betas, gamma, n, S0, i_0, beta_window)
+    rmse = float(np.sqrt(np.mean((np.log10(m + 1) - np.log10(obs + 1)) ** 2)))
+    return betas, gamma, rmse
+
+
+
+def backtest(country, horizon, S0, beta_window=14, i_0=2):
+    """Fit on all but the last `horizon` days, then score the projection.
+
+    This is the number the 2020 repo never reported: how wrong is a 30/60/90
+    day projection, measured on data the fit never saw.
+    """
+    df = pd.read_csv('data/time_series_19-covid-Confirmed-country.csv')
+    row = df[df['Country/Region'] == country]
+    if not len(row):
+        sys.exit("Country not found in data: " + country)
+    obs = row.iloc[0].values[4:].astype(float)
+    dates = df.columns[4:]
+    n = len(obs)
+    if horizon >= n - 30:
+        sys.exit("Horizon too large for this series (%d days)" % n)
+
+    cut = n - horizon
+    train = obs[:cut]
+    betas, gamma, fit_rmse = fit_sir(train, S0, i_0, beta_window)
+    nwin = len(betas)
+    total = n
+    betas_ext = np.append(betas, np.full(max(0, total // beta_window - nwin + 1), betas[-1]))
+    proj = simulate_sir(betas_ext, gamma, total, S0, i_0, beta_window)
+
+    print("backtest: %s, fit on first %d days (%s), project %d days to %s"
+          % (country, cut, dates[0], horizon, dates[-1]))
+    print("  fit rmse (log10): %.3f, R0 last window: %.2f" % (fit_rmse, betas[-1] / gamma))
+    print("  %-6s %12s %12s %8s" % ("days", "projected", "actual", "ratio"))
+    for k in sorted(set([x for x in (30, 60, 90, horizon) if x <= horizon])):
+        p = proj[cut + k - 1]
+        a = obs[cut + k - 1]
+        print("  +%-5d %12.0f %12.0f %8.2fx" % (k, p, a, p / a if a else float('nan')))
+
+
 def loss(point, data, recovered, s_0, i_0, r_0):
     """Kept for backwards compatibility with the CLI; no longer used by train()."""
     size = len(data)
@@ -269,7 +303,7 @@ def loss(point, data, recovered, s_0, i_0, r_0):
 
 
 def main():
-    countries, download, startdate, predict_range, s_0, i_0, r_0, beta_window = parse_arguments()
+    countries, download, startdate, predict_range, s_0, i_0, r_0, beta_window, backtest_days = parse_arguments()
 
     if download:
         data_d = load_json("./data_url.json")
@@ -280,8 +314,12 @@ def main():
     sumCases_province('data/time_series_19-covid-Deaths.csv', 'data/time_series_19-covid-Deaths-country.csv')
 
     for country in countries:
-        learner = Learner(country, loss, startdate, predict_range, s_0, i_0, r_0, beta_window)
-        learner.train()
+        if backtest_days:
+            S0 = s_0 or population_of(country, 100000)
+            backtest(country, backtest_days, S0, beta_window, i_0)
+        else:
+            learner = Learner(country, loss, startdate, predict_range, s_0, i_0, r_0, beta_window)
+            learner.train()
 
 
 if __name__ == '__main__':

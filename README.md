@@ -33,7 +33,21 @@ usage: solver.py [-h] [--countries COUNTRY_CSV] [--download-data]
   --I_0 I_0                 Initial infected, default 2
   --R_0 R_0                 Initial recovered, default 0
   --beta-window BETA_WINDOW Days per beta window, default 14
+  --backtest DAYS           Hold out the last DAYS, fit on the rest and report
+                            the projection error for those days
 ```
+
+## Checking it
+
+The model reports its own fit error and can check itself out of-sample:
+
+```
+$ python solver.py --countries Italy --backtest 90
+```
+
+This fits on everything except the last 90 days, then prints projected versus
+actual cumulative cases at +30, +60, +90 days. It is the number the 2020
+version never reported.
 
 ## What the model does
 
