@@ -1,45 +1,63 @@
 # COVID-19 SIR Model Estimation
-SIR model estimation on COVID-19 cases dataset. There is a blog post describing the detail of the SIR model and COVID-19 cases dataset.
 
-- [https://www.lewuathe.com/covid-19-dynamics-with-sir-model.html](https://www.lewuathe.com/covid-19-dynamics-with-sir-model.html)
+SIR model estimation on the JHU CSSE COVID-19 dataset.
 
-![japan](/Japan.png)
+This repository started in March 2020 as a community effort to fit a simple
+SIR model to the first weeks of the pandemic. It has been revised in
+December 2026 against the full record. See [REVISION.md](REVISION.md) for
+what changed and why.
 
 ## Usage
 
-All dependencies are resolved by [Pipenv](https://pipenv.kennethreitz.org/en/latest/)
+Dependencies are resolved with [Pipenv](https://pipenv.kennethreitz.org/en/latest/)
+or pip:
 
 ```
-$ poetry install
-$ poetry run python solver.py
+$ pip install numpy scipy pandas matplotlib
+$ python solver.py --countries Italy --prediction-days 90
 ```
 
-Option to run
+Options
 ```
 usage: solver.py [-h] [--countries COUNTRY_CSV] [--download-data]
                  [--start-date START_DATE] [--prediction-days PREDICT_RANGE]
                  [--S_0 S_0] [--I_0 I_0] [--R_0 R_0]
+                 [--beta-window BETA_WINDOW]
 
-optional arguments:
-  -h, --help            show this help message and exit
-  --countries COUNTRY_CSV
-                        Countries on CSV format. It must exact match the data
-                        names or you will get out of bonds error.
-  --download-data       Download fresh data and then run
-  --start-date START_DATE
-                        Start date on MM/DD/YY format ... I know ...It
-                        defaults to first data available 1/22/20
-  --prediction-days PREDICT_RANGE
-                        Days to predict with the model. Defaults to 150
-  --S_0 S_0             S_0. Defaults to 100000
-  --I_0 I_0             I_0. Defaults to 2
-  --R_0 R_0             R_0. Defaults to 0
+  --countries COUNTRY_CSV   Countries on CSV format. Must match JHU names.
+  --download-data           Download fresh data, then run (default: on)
+  --start-date START_DATE   Start date MM/DD/YY, default first day available
+  --prediction-days N       Days to project, default 150
+  --S_0 S_0                 Initial susceptible. Defaults to the country
+                            population from data/population.csv
+  --I_0 I_0                 Initial infected, default 2
+  --R_0 R_0                 Initial recovered, default 0
+  --beta-window BETA_WINDOW Days per beta window, default 14
+  --backtest DAYS           Hold out the last DAYS, fit on the rest and report
+                            the projection error for those days
 ```
 
+## Checking it
+
+The model reports its own fit error and can check itself out of-sample:
+
+```
+$ python solver.py --countries Italy --backtest 90
+```
+
+This fits on everything except the last 90 days, then prints projected versus
+actual cumulative cases at +30, +60, +90 days. It is the number the 2020
+version never reported.
+
+## What the model does
+
+A standard SIR, in population fractions, with `beta` piecewise-constant over
+`--beta-window` days and fitted jointly with `gamma`. The plot shows the fit
+over the history and a projection that holds `beta` at the last fitted
+window. The projection is a scenario, not a forecast: `beta` is set by
+behaviour and policy, and no model can read the next value from case counts.
 
 ## Data Sources
 
-The data used by this simulation is available in:
-
 - [CSSEGISandData/COVID-19](https://github.com/CSSEGISandData/COVID-19)
-
+- Population: `data/population.csv` (194 countries)
